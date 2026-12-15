@@ -14,6 +14,7 @@ import 'package:smart_entry/features/reports/widgets/whatsapp_batch_dialog.dart'
 import '../shared_report_state.dart';
 import 'package:smart_entry/core/localization/app_strings.dart';
 import 'package:smart_entry/core/app_state.dart';
+import 'package:smart_entry/core/items/item_service.dart';
 import '../../../services/billing_lock_service.dart';
 
 class MonthlyClosingWidget extends StatefulWidget {
@@ -234,19 +235,42 @@ class _MonthlyClosingWidgetState extends State<MonthlyClosingWidget> {
         }
       }
 
-      var priceDoc = await Supabase.instance.client
-          .from('global_settings')
-          .select()
-          .eq('organization_id', orgId)
-          .or('id.eq.prices,id.eq.${orgId}_prices')
-          .maybeSingle();
-      var pData = priceDoc ?? {};
+      final orgItems = await ItemService.getItems(
+        organizationId: orgId,
+        activeOnly: false,
+      );
+
+      Map<String, dynamic>? legacyPrices;
+      try {
+        legacyPrices = await Supabase.instance.client
+            .from('global_settings')
+            .select()
+            .eq('organization_id', orgId)
+            .or('id.eq.prices,id.eq.${orgId}_prices')
+            .maybeSingle();
+      } catch (_) {}
+
+      double f1Price = orgItems.where((it) => it.slotIndex == 1).firstOrNull?.unitPrice ??
+          (legacyPrices?['fertilizer1Price'] as num?)?.toDouble() ??
+          15500.0;
+      double f2Price = orgItems.where((it) => it.slotIndex == 2).firstOrNull?.unitPrice ??
+          (legacyPrices?['fertilizer2Price'] as num?)?.toDouble() ??
+          18000.0;
+      double t1Price = orgItems.where((it) => it.slotIndex == 3).firstOrNull?.unitPrice ??
+          (legacyPrices?['teaPacket1Price'] as num?)?.toDouble() ??
+          650.0;
+      double t2Price = orgItems.where((it) => it.slotIndex == 4).firstOrNull?.unitPrice ??
+          (legacyPrices?['teaPacket2Price'] as num?)?.toDouble() ??
+          0.0;
 
       double teaRate = (ratesDoc['teaRate'] ?? 0).toDouble();
       double teaRate2 = (ratesDoc['teaRate2'] ?? 0).toDouble();
       double transRate = (ratesDoc['transportRate'] ?? 0).toDouble();
 
-      var customers = await Supabase.instance.client.from('customers').select().eq('organization_id', AppState.currentOrganizationId.value ?? '');
+      var customers = await Supabase.instance.client
+          .from('customers')
+          .select()
+          .eq('organization_id', AppState.currentOrganizationId.value ?? '');
 
       String searchKey =
           "$_currentYear-${_selectedMonth.toString().padLeft(2, '0')}";
@@ -256,7 +280,8 @@ class _MonthlyClosingWidgetState extends State<MonthlyClosingWidget> {
       while (true) {
         var chunk = await Supabase.instance.client
             .from('daily_entries')
-            .select().eq('organization_id', AppState.currentOrganizationId.value ?? '')
+            .select()
+            .eq('organization_id', AppState.currentOrganizationId.value ?? '')
             .gte('date', "$searchKey-01")
             .lte('date', "$searchKey-31")
             .range(offset, offset + limit - 1);
@@ -276,7 +301,8 @@ class _MonthlyClosingWidgetState extends State<MonthlyClosingWidget> {
           .map(
             (customer) => Supabase.instance.client
                 .from('finalized_bills')
-                .select().eq('organization_id', AppState.currentOrganizationId.value ?? '')
+                .select()
+                .eq('organization_id', AppState.currentOrganizationId.value ?? '')
                 .eq('id', "${customer['id']}_$prevMonthKey")
                 .maybeSingle(),
           )
@@ -298,57 +324,44 @@ class _MonthlyClosingWidgetState extends State<MonthlyClosingWidget> {
           (a, b) => a['date'].toString().compareTo(b['date'].toString()),
         );
 
-        double totalW = 0, totalW2 = 0, totalAdv = 0, f1Q = 0, f2Q = 0, t1Q = 0, t2Q = 0;
+        double totalW = 0, totalW2 = 0, totalAdv = 0;
+        double f1Q = 0, f2Q = 0, t1Q = 0, t2Q = 0;
+        double f1AmtTotal = 0, f2AmtTotal = 0, t1AmtTotal = 0, t2AmtTotal = 0;
+        double dynamicAmtTotal = 0;
         List<Map<String, dynamic>> rows = [];
 
         for (var d in monthlyEntries) {
           double w = (d['netWeight'] ?? 0).toDouble();
           double w2 = (d['netWeight2'] ?? 0).toDouble();
           double adv = (d['advanceAmount'] ?? 0).toDouble();
-          double f1q = (d['fertilizer1Qty'] ?? 0).toDouble();
-          double f2q = (d['fertilizer2Qty'] ?? 0).toDouble();
-          double t1q = (d['teaPacket1Qty'] ?? 0).toDouble();
-          double t2q = (d['teaPacket2Qty'] ?? 0).toDouble();
 
           totalW += w;
           totalW2 += w2;
           totalAdv += adv;
-          f1Q += f1q;
-          f2Q += f2q;
-          t1Q += t1q;
-          t2Q += t2q;
+
+          final parsed = ItemService.parseDailyEntryItems(
+            d,
+            f1Price: f1Price,
+            f2Price: f2Price,
+            t1Price: t1Price,
+            t2Price: t2Price,
+          );
+
+          f1Q += parsed.f1Qty;
+          f2Q += parsed.f2Qty;
+          t1Q += parsed.t1Qty;
+          t2Q += parsed.t2Qty;
+          f1AmtTotal += parsed.f1Amt;
+          f2AmtTotal += parsed.f2Amt;
+          t1AmtTotal += parsed.t1Amt;
+          t2AmtTotal += parsed.t2Amt;
+          dynamicAmtTotal += parsed.otherDynamicAmt;
 
           List<Map<String, dynamic>> items = [];
-          if (adv > 0)
+          if (adv > 0) {
             items.add({'desc': 'Advance', 'qty': 0, 'uPrice': 0, 'amt': adv});
-          if (f1q > 0)
-            items.add({
-              'desc': 'Fert 01',
-              'qty': f1q,
-              'uPrice': (pData['fertilizer1Price'] ?? 0).toDouble(),
-              'amt': f1q * (pData['fertilizer1Price'] ?? 0),
-            });
-          if (f2q > 0)
-            items.add({
-              'desc': 'Fert 02',
-              'qty': f2q,
-              'uPrice': (pData['fertilizer2Price'] ?? 0).toDouble(),
-              'amt': f2q * (pData['fertilizer2Price'] ?? 0),
-            });
-          if (t1q > 0)
-            items.add({
-              'desc': 'Tea Pkt 01',
-              'qty': t1q,
-              'uPrice': (pData['teaPacket1Price'] ?? 0).toDouble(),
-              'amt': t1q * (pData['teaPacket1Price'] ?? 0),
-            });
-          if (t2q > 0)
-            items.add({
-              'desc': 'Tea Pkt 02',
-              'qty': t2q,
-              'uPrice': (pData['teaPacket2Price'] ?? 0).toDouble(),
-              'amt': t2q * (pData['teaPacket2Price'] ?? 0),
-            });
+          }
+          items.addAll(parsed.itemsList);
 
           rows.add({'date': d['date'], 'weight': w, 'weight2': w2, 'items': items});
         }
@@ -370,12 +383,7 @@ class _MonthlyClosingWidgetState extends State<MonthlyClosingWidget> {
 
         double gross = (totalW * teaRate) + (totalW2 * teaRate2);
         double trans = (totalW + totalW2) * transRate;
-        double other =
-            totalAdv +
-            (f1Q * (pData['fertilizer1Price'] ?? 0)) +
-            (f2Q * (pData['fertilizer2Price'] ?? 0)) +
-            (t1Q * (pData['teaPacket1Price'] ?? 0)) +
-            (t2Q * (pData['teaPacket2Price'] ?? 0));
+        double other = totalAdv + f1AmtTotal + f2AmtTotal + t1AmtTotal + t2AmtTotal + dynamicAmtTotal;
 
         results.add({
           'customerId': customer['id'],
@@ -397,13 +405,14 @@ class _MonthlyClosingWidgetState extends State<MonthlyClosingWidget> {
             'tableRows': rows,
             'advTotal': totalAdv,
             'f1Qty': f1Q,
-            'f1Total': f1Q * (pData['fertilizer1Price'] ?? 0),
+            'f1Total': f1AmtTotal,
             'f2Qty': f2Q,
-            'f2Total': f2Q * (pData['fertilizer2Price'] ?? 0),
+            'f2Total': f2AmtTotal,
             't1Qty': t1Q,
-            't1Total': t1Q * (pData['teaPacket1Price'] ?? 0),
+            't1Total': t1AmtTotal,
             't2Qty': t2Q,
-            't2Total': t2Q * (pData['teaPacket2Price'] ?? 0),
+            't2Total': t2AmtTotal,
+            'dynamicItemsAmt': dynamicAmtTotal,
           },
           'isFinalized': _isAlreadyFinalized,
         });
@@ -448,6 +457,7 @@ class _MonthlyClosingWidgetState extends State<MonthlyClosingWidget> {
       double totalWeight = 0, totalGross = 0, totalAdvance = 0;
       double totalF1Qty = 0, totalF1Amt = 0, totalF2Qty = 0, totalF2Amt = 0;
       double totalT1Qty = 0, totalT1Amt = 0, totalT2Qty = 0, totalT2Amt = 0;
+      double totalDynamicAmt = 0;
       double totalTransport = 0,
           totalPositiveNet = 0,
           totalNegativeNet = 0,
@@ -497,6 +507,7 @@ class _MonthlyClosingWidgetState extends State<MonthlyClosingWidget> {
         totalT1Amt += (b['t1Total'] ?? 0).toDouble();
         totalT2Qty += (b['t2Qty'] ?? 0).toDouble();
         totalT2Amt += (b['t2Total'] ?? 0).toDouble();
+        totalDynamicAmt += (b['dynamicItemsAmt'] ?? 0).toDouble();
         totalTransport += (b['transportCost'] ?? 0).toDouble();
 
         double net = (b['netPayable'] ?? 0).toDouble();
@@ -523,7 +534,7 @@ class _MonthlyClosingWidgetState extends State<MonthlyClosingWidget> {
         _progressValue = 0.85;
       });
 
-      // 💡 Batch Database Insert - One single fast network call instead of 50+
+      // Batch Database Insert
       if (finalizedBillsBatch.isNotEmpty) {
         await Supabase.instance.client
             .from('finalized_bills')
@@ -566,13 +577,10 @@ class _MonthlyClosingWidgetState extends State<MonthlyClosingWidget> {
         _progressValue = 0.95;
       });
 
-      // 💡 නව PDF ගොනු නාමයේ ආකෘතිය: year_month_currenttime.pdf
       await BillingLockService().fetchLatestFinalizedMonth(forceRefresh: true);
       String currentTime = DateFormat('hh_mm_ss_a').format(DateTime.now());
       String customFileName = "${_currentYear}_${monthName}_$currentTime.pdf";
 
-      // 🚀 🚀 🚀 ප්‍රධාන වෙනස මෙතැනයි 🚀 🚀 🚀
-      // Windows වලදී නම හරියටම Save As වෙන්න layoutPdf වෙනුවට sharePdf භාවිතා කර ඇත.
       await Printing.sharePdf(
         bytes: await pdf.save(),
         filename: customFileName,
@@ -591,6 +599,165 @@ class _MonthlyClosingWidgetState extends State<MonthlyClosingWidget> {
       ).showSnackBar(SnackBar(content: Text('Error: $e')));
     } finally {
       setState(() => _isCalculating = false);
+    }
+  }
+
+  Future<void> _recalculateAndSaveAll() async {
+    final orgId = AppState.currentOrganizationId.value ?? '';
+    if (orgId.isEmpty || _billingList.isEmpty) return;
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(AppStrings.isSinhala ? 'මාසික බිල්පත් නැවත සකසන්නද?' : 'Recalculate All Bills?'),
+        content: Text(
+          AppStrings.isSinhala
+              ? 'මෙම මාසයේ සියලුම සැපයුම්කරුවන්ගේ බිල්පත් සහ මාසික ව්‍යාපාරික සාරාංශය නව මිල ගණන් අනුව යාවත්කාලීන වේ. ඔබට ඉදිරියට යාමට අවශ්‍යද?'
+              : 'All supplier bills and the monthly business summary for this month will be recalculated with current rates and item prices. Do you want to proceed?',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text(AppStrings.no),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF1976D2)),
+            child: Text(AppStrings.yes, style: const TextStyle(color: Colors.white)),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed != true) return;
+
+    setState(() {
+      _isCalculating = true;
+      _progressMessage = AppStrings.isSinhala ? 'යාවත්කාලීන වෙමින් පවතී...' : 'Recalculating & Updating...';
+      _progressValue = 0.1;
+    });
+
+    try {
+      double totalWeight = 0, totalGross = 0, totalAdvance = 0;
+      double totalF1Qty = 0, totalF1Amt = 0, totalF2Qty = 0, totalF2Amt = 0;
+      double totalT1Qty = 0, totalT1Amt = 0, totalT2Qty = 0, totalT2Amt = 0;
+      double totalDynamicAmt = 0;
+      double totalTransport = 0, totalPositiveNet = 0, totalNegativeNet = 0, totalNet = 0;
+
+      List<Map<String, dynamic>> updatedBillsBatch = [];
+
+      for (int i = 0; i < _billingList.length; i++) {
+        var item = _billingList[i];
+        var b = item['bill'];
+        String monthKey = b['displayMonth'].toString().replaceAll(' ', '-');
+
+        updatedBillsBatch.add({
+          'id': "${item['customerId']}_$monthKey",
+          'customerId': item['customerId'],
+          'customerName': item['name'],
+          'refNumber': item['ref'],
+          'billData': b,
+          'finalizedAt': DateTime.now().toIso8601String(),
+          'organization_id': orgId,
+        });
+
+        double bTeaRate = (b['teaRate'] ?? 0).toDouble();
+        double bGross = (b['grossIncome'] ?? 0).toDouble();
+        double tw = bTeaRate > 0 ? bGross / bTeaRate : 0;
+        totalWeight += tw;
+        totalGross += bGross;
+        totalAdvance += (b['advTotal'] ?? 0).toDouble();
+        totalF1Qty += (b['f1Qty'] ?? 0).toDouble();
+        totalF1Amt += (b['f1Total'] ?? 0).toDouble();
+        totalF2Qty += (b['f2Qty'] ?? 0).toDouble();
+        totalF2Amt += (b['f2Total'] ?? 0).toDouble();
+        totalT1Qty += (b['t1Qty'] ?? 0).toDouble();
+        totalT1Amt += (b['t1Total'] ?? 0).toDouble();
+        totalT2Qty += (b['t2Qty'] ?? 0).toDouble();
+        totalT2Amt += (b['t2Total'] ?? 0).toDouble();
+        totalDynamicAmt += (b['dynamicItemsAmt'] ?? 0).toDouble();
+        totalTransport += (b['transportCost'] ?? 0).toDouble();
+
+        double net = (b['netPayable'] ?? 0).toDouble();
+        totalNet += net;
+        if (net > 0) {
+          totalPositiveNet += net;
+        } else {
+          totalNegativeNet += net.abs();
+        }
+      }
+
+      if (updatedBillsBatch.isNotEmpty) {
+        await Supabase.instance.client
+            .from('finalized_bills')
+            .upsert(updatedBillsBatch);
+      }
+
+      String monthName = DateFormat('MMMM').format(DateTime(_currentYear, _selectedMonth));
+      String ratesDocId = "$_currentYear-$monthName";
+      final summaryDocId = '${orgId}_$ratesDocId';
+
+      final updatedSummary = {
+        'id': summaryDocId,
+        'totalWeight': totalWeight,
+        'totalGross': totalGross,
+        'totalAdvance': totalAdvance,
+        'totalF1Qty': totalF1Qty,
+        'totalF1Amt': totalF1Amt,
+        'totalF2Qty': totalF2Qty,
+        'totalF2Amt': totalF2Amt,
+        'totalT1Qty': totalT1Qty,
+        'totalT1Amt': totalT1Amt,
+        'totalT2Qty': totalT2Qty,
+        'totalT2Amt': totalT2Amt,
+        'totalTransport': totalTransport,
+        'totalPositiveNet': totalPositiveNet,
+        'totalNegativeNet': totalNegativeNet,
+        'totalNet': totalNet,
+        'finalizedAt': DateTime.now().toIso8601String(),
+        'organization_id': orgId,
+      };
+
+      await Supabase.instance.client
+          .from('monthly_summaries')
+          .upsert(updatedSummary);
+
+      await BillingLockService().fetchLatestFinalizedMonth(forceRefresh: true);
+
+      setState(() {
+        _monthlySummaryData = updatedSummary;
+        _isCalculating = false;
+        _progressMessage = '';
+        _progressValue = null;
+      });
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              AppStrings.isSinhala
+                  ? 'සියලුම බිල්පත් සහ මාසික සාරාංශය සාර්ථකව යාවත්කාලීන කරන ලදී!'
+                  : 'All bills and monthly summary successfully updated!',
+            ),
+            backgroundColor: Colors.green.shade700,
+          ),
+        );
+      }
+    } catch (e) {
+      debugPrint('Error updating bills: $e');
+      setState(() {
+        _isCalculating = false;
+        _progressMessage = '';
+        _progressValue = null;
+      });
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('${AppStrings.errorPrefix}$e'),
+            backgroundColor: Colors.red,
+          ),
+        );
+      }
     }
   }
 
@@ -1246,6 +1413,12 @@ class _MonthlyClosingWidgetState extends State<MonthlyClosingWidget> {
                                     s['totalT2Qty'],
                                     s['totalT2Amt'],
                                   ),
+                                  if ((s['totalDynamicAmt'] ?? 0) > 0)
+                                    _itemRow(
+                                      "වෙනත් භාණ්ඩ",
+                                      "-",
+                                      s['totalDynamicAmt'],
+                                    ),
                                   _itemRow(
                                     "ප්‍රවාහන ගාස්තු",
                                     "-",
@@ -1544,6 +1717,8 @@ class _MonthlyClosingWidgetState extends State<MonthlyClosingWidget> {
       );
     } else {
       if (_isAlreadyFinalized) {
+        String monthName = DateFormat('MMMM').format(DateTime(_currentYear, _selectedMonth));
+        final isLatestAllowed = BillingLockService().isLatestFinalizedMonth("$_currentYear-$monthName");
         return Row(
           children: [
             Expanded(
@@ -1554,10 +1729,10 @@ class _MonthlyClosingWidgetState extends State<MonthlyClosingWidget> {
                   child: Container(
                     height: 48,
                     decoration: BoxDecoration(
-                      color: actionColor.withOpacity(0.15),
+                      color: actionColor.withValues(alpha: 0.15),
                       borderRadius: BorderRadius.circular(12),
                       border: Border.all(
-                        color: actionColor.withOpacity(0.5),
+                        color: actionColor.withValues(alpha: 0.5),
                         width: 1.5,
                       ),
                     ),
@@ -1582,6 +1757,56 @@ class _MonthlyClosingWidgetState extends State<MonthlyClosingWidget> {
                 ),
               ),
             ),
+            if (isLatestAllowed) ...[
+              const SizedBox(width: 8),
+              Expanded(
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(12),
+                  child: BackdropFilter(
+                    filter: ImageFilter.blur(sigmaX: 10, sigmaY: 10),
+                    child: Container(
+                      height: 48,
+                      decoration: BoxDecoration(
+                        color: Colors.orange.withValues(alpha: 0.15),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                          color: Colors.orange.withValues(alpha: 0.5),
+                          width: 1.5,
+                        ),
+                      ),
+                      child: Material(
+                        color: Colors.transparent,
+                        child: InkWell(
+                          onTap: _recalculateAndSaveAll,
+                          child: Center(
+                            child: Row(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                const Icon(
+                                  Icons.sync,
+                                  color: Colors.deepOrange,
+                                  size: 16,
+                                ),
+                                const SizedBox(width: 6),
+                                Text(
+                                  AppStrings.isSinhala ? "නැවත සකසන්න" : "RECALCULATE ALL",
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.bold,
+                                    fontSize: 12,
+                                    letterSpacing: 0.5,
+                                    color: Colors.deepOrange,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
             const SizedBox(width: 8),
             Expanded(
               child: ClipRRect(
@@ -1591,10 +1816,10 @@ class _MonthlyClosingWidgetState extends State<MonthlyClosingWidget> {
                   child: Container(
                     height: 48,
                     decoration: BoxDecoration(
-                      color: Colors.green.withOpacity(0.15),
+                      color: Colors.green.withValues(alpha: 0.15),
                       borderRadius: BorderRadius.circular(12),
                       border: Border.all(
-                        color: Colors.green.withOpacity(0.5),
+                        color: Colors.green.withValues(alpha: 0.5),
                         width: 1.5,
                       ),
                     ),
@@ -1919,6 +2144,8 @@ class _MonthlyClosingWidgetState extends State<MonthlyClosingWidget> {
                   _itemRow("පොහොර 02", s['totalF2Qty'], s['totalF2Amt']),
                   _itemRow("තේ පැකට් 01", s['totalT1Qty'], s['totalT1Amt']),
                   _itemRow("තේ පැකට් 02", s['totalT2Qty'], s['totalT2Amt']),
+                  if ((s['totalDynamicAmt'] ?? 0) > 0)
+                    _itemRow("වෙනත් භාණ්ඩ", "-", s['totalDynamicAmt']),
                   _itemRow("ප්‍රවාහන ගාස්තු", "-", s['totalTransport']),
                 ],
               ),
@@ -2240,7 +2467,7 @@ class _MonthlyClosingWidgetState extends State<MonthlyClosingWidget> {
                             style: pw.TextStyle(font: fmFont, fontSize: 10),
                           ),
                           pw.Text(
-                            '${b['f1Qty']} x Rs.${(b['f1Total'] / b['f1Qty']).toStringAsFixed(2)} = Rs.${b['f1Total'].toStringAsFixed(2)}',
+                            '${b['f1Qty']} x Rs.${(b['f1Qty'] > 0 ? (b['f1Total'] / b['f1Qty']) : 0.0).toStringAsFixed(2)} = Rs.${b['f1Total'].toStringAsFixed(2)}',
                             style: pw.TextStyle(font: engFont, fontSize: 8),
                           ),
                         ],
@@ -2254,7 +2481,7 @@ class _MonthlyClosingWidgetState extends State<MonthlyClosingWidget> {
                             style: pw.TextStyle(font: fmFont, fontSize: 10),
                           ),
                           pw.Text(
-                            '${b['f2Qty']} x Rs.${(b['f2Total'] / b['f2Qty']).toStringAsFixed(2)} = Rs.${b['f2Total'].toStringAsFixed(2)}',
+                            '${b['f2Qty']} x Rs.${(b['f2Qty'] > 0 ? (b['f2Total'] / b['f2Qty']) : 0.0).toStringAsFixed(2)} = Rs.${b['f2Total'].toStringAsFixed(2)}',
                             style: pw.TextStyle(font: engFont, fontSize: 8),
                           ),
                         ],
@@ -2268,7 +2495,7 @@ class _MonthlyClosingWidgetState extends State<MonthlyClosingWidget> {
                             style: pw.TextStyle(font: fmFont, fontSize: 10),
                           ),
                           pw.Text(
-                            '${b['t1Qty']} x Rs.${(b['t1Total'] / b['t1Qty']).toStringAsFixed(2)} = Rs.${b['t1Total'].toStringAsFixed(2)}',
+                            '${b['t1Qty']} x Rs.${(b['t1Qty'] > 0 ? (b['t1Total'] / b['t1Qty']) : 0.0).toStringAsFixed(2)} = Rs.${b['t1Total'].toStringAsFixed(2)}',
                             style: pw.TextStyle(font: engFont, fontSize: 8),
                           ),
                         ],
@@ -2282,11 +2509,47 @@ class _MonthlyClosingWidgetState extends State<MonthlyClosingWidget> {
                             style: pw.TextStyle(font: fmFont, fontSize: 10),
                           ),
                           pw.Text(
-                            '${b['t2Qty']} x Rs.${(b['t2Total'] / b['t2Qty']).toStringAsFixed(2)} = Rs.${b['t2Total'].toStringAsFixed(2)}',
+                            '${b['t2Qty']} x Rs.${(b['t2Qty'] > 0 ? (b['t2Total'] / b['t2Qty']) : 0.0).toStringAsFixed(2)} = Rs.${b['t2Total'].toStringAsFixed(2)}',
                             style: pw.TextStyle(font: engFont, fontSize: 8),
                           ),
                         ],
                       ),
+
+                    ...(() {
+                      Map<String, Map<String, double>> extraItems = {};
+                      for (var r in (b['tableRows'] as List? ?? [])) {
+                        for (var it in (r['items'] as List? ?? [])) {
+                          int slot = (it['slot'] as num?)?.toInt() ?? 0;
+                          String desc = (it['desc'] ?? '').toString();
+                          if (slot > 4 || (slot == 0 && desc != 'Advance' && !desc.contains('Fert') && !desc.contains('Tea Pkt'))) {
+                            double q = (it['qty'] as num?)?.toDouble() ?? 0.0;
+                            double a = (it['amt'] as num?)?.toDouble() ?? 0.0;
+                            if (q > 0) {
+                              extraItems.putIfAbsent(desc, () => {'qty': 0.0, 'amt': 0.0});
+                              extraItems[desc]!['qty'] = (extraItems[desc]!['qty'] ?? 0.0) + q;
+                              extraItems[desc]!['amt'] = (extraItems[desc]!['amt'] ?? 0.0) + a;
+                            }
+                          }
+                        }
+                      }
+                      return extraItems.entries.map((e) {
+                        double eq = e.value['qty']!;
+                        double ea = e.value['amt']!;
+                        double eu = eq > 0 ? ea / eq : 0.0;
+                        return pw.Row(
+                          children: [
+                            pw.Text(
+                              '${e.key} ',
+                              style: pw.TextStyle(font: engFont, fontSize: 8),
+                            ),
+                            pw.Text(
+                              '$eq x Rs.${eu.toStringAsFixed(2)} = Rs.${ea.toStringAsFixed(2)}',
+                              style: pw.TextStyle(font: engFont, fontSize: 8),
+                            ),
+                          ],
+                        );
+                      });
+                    })(),
 
                     pw.SizedBox(height: 4),
                     pw.Row(
@@ -2375,7 +2638,7 @@ class _MonthlyClosingWidgetState extends State<MonthlyClosingWidget> {
                     ),
                     _pdfSummaryRow(
                       'fmdfydr iy f;a fld<',
-                      '-${(b['f1Total'] + b['f2Total'] + b['t1Total'] + b['t2Total']).toStringAsFixed(2)}',
+                      '-${(b['f1Total'] + b['f2Total'] + b['t1Total'] + b['t2Total'] + (b['dynamicItemsAmt'] ?? 0)).toStringAsFixed(2)}',
                       fmFont,
                       engFont,
                     ),
